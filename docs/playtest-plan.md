@@ -541,6 +541,29 @@ upload. Final artifact:
 `prl-windows-x86_64-1b723c6c370a2d33637cc5b3bf4428753ec7fe13`
 (ID 13775054229). No packaged Windows launch was performed.
 
+Headless play-probe evidence, 2026-12-13:
+`crates/prl_gen/examples/play_probe.rs` drives a conservative bot policy
+(quaff a healing potion above half HP, nearest-hostile-first engagement,
+equip once) through the full playable crypt via real commands only:
+approach, floor one, floor two, guardian, completion. Across 50 seeds, 50/50
+runs completed with zero deaths. Observed signals: run length 118-290
+committed player actions; damage taken 43-170 (mean ~110); final HP 21-40 of
+40, never close to death; 3-9 heals used per run; exactly 5 kills per run
+(encounters are fixed content); ~21 pickups and 1-2 door opens per run; one
+equip decision per run. Findings recorded as
+[I-049](backlog.md): difficulty pressure is near zero for a cautious
+player, which matters for the I-007 arena retune, Q-004/Q-019 encounter
+numbers and the Q-010 challenge-gain model; the identify loop was never
+exercised (the bot carried both Identify scrolls unused, and the Magic-rarity
+exit rewards completed the slice unidentified); and with two equipment slots
+and fixed supplies there is little gear-comparison pressure yet (I-013/I-014).
+The harness itself also produced `BlockedTerrain`/`CornerBlocked` rejection
+spam when its naive pathfinder ignored the exact Q-008 corner rule: a harness
+bug, but evidence that movement rules can confuse even an agent that knows
+the map, worth watching for human players. This is automated bot evidence,
+not human feedback; Windows hands-on acceptance remains I-001/I-004/I-005 and
+no balance change is included.
+
 After P5, prioritize observed problems before breadth. The next slice can add a
 minimal town/overworld link, dungeon resets, ranged/magic and character setup.
 Housing, crafting, companions and NG+ remain later spec milestones. P0-P5 cover
