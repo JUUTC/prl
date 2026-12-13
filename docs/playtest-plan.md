@@ -542,27 +542,43 @@ upload. Final artifact:
 (ID 13775054229). No packaged Windows launch was performed.
 
 Headless play-probe evidence, 2026-12-13:
-`crates/prl_gen/examples/play_probe.rs` drives a conservative bot policy
-(quaff a healing potion above half HP, nearest-hostile-first engagement,
-equip once) through the full playable crypt via real commands only:
-approach, floor one, floor two, guardian, completion. Across 50 seeds, 50/50
-runs completed with zero deaths. Observed signals: run length 118-290
-committed player actions; damage taken 43-170 (mean ~110); final HP 21-40 of
-40, never close to death; 3-9 heals used per run; exactly 5 kills per run
-(encounters are fixed content); ~21 pickups and 1-2 door opens per run; one
-equip decision per run. Findings recorded as
-[I-049](backlog.md): difficulty pressure is near zero for a cautious
-player, which matters for the I-007 arena retune, Q-004/Q-019 encounter
-numbers and the Q-010 challenge-gain model; the identify loop was never
-exercised (the bot carried both Identify scrolls unused, and the Magic-rarity
-exit rewards completed the slice unidentified); and with two equipment slots
-and fixed supplies there is little gear-comparison pressure yet (I-013/I-014).
+`crates/prl_gen/examples/play_probe.rs` drives bot policies through the
+full playable crypt via real commands only: approach, floor one, floor two,
+guardian, completion. The initial cautious-only sweep (heal above half HP,
+nearest-hostile-first, equip once) completed 50/50 seeds with zero deaths,
+run length 118-290 committed player actions, damage taken 43-170 (mean
+~110), final HP 21-40 of 40, 3-9 heals per run, exactly 5 kills per run
+(encounters are fixed content), ~21 pickups and 1-2 door opens; the identify
+loop was never exercised and only one equip decision occurred per run.
 The harness itself also produced `BlockedTerrain`/`CornerBlocked` rejection
 spam when its naive pathfinder ignored the exact Q-008 corner rule: a harness
 bug, but evidence that movement rules can confuse even an agent that knows
-the map, worth watching for human players. This is automated bot evidence,
-not human feedback; Windows hands-on acceptance remains I-001/I-004/I-005 and
-no balance change is included.
+the map, worth watching for human players.
+
+Follow-up probe sweep (same day, I-049), three configurations over seeds
+1-50, all completing without harness errors after `cargo fmt`, strict
+all-target clippy and the 11-test `prl_gen` suite passed:
+
+| Policy | Outcome | Signals |
+|---|---|---|
+| cautious (heal >50%, equip, no identify) | 50/50 completed, 0 deaths | final HP 29-40 of 40; mean damage 90.7; 119-286 actions; 2 equips/run |
+| cautious + identify (reward gear picked up at exits, both scrolls spent) | 50/50 completed, 0 deaths | 152/152 identify attempts succeeded (3 per run, both scrolls spent); mean damage 54.0; final HP 29-40; 4 equips/run; occasional `BackpackFull` rejection when supplies + rewards exceed the 60 kg cap |
+| bold (no heals, no equip) | 0/50 completed, 50 deaths | died on floor 1 (8 seeds) or floor 2 (42); 40-52 total damage taken before death; 45-158 actions |
+
+Findings recorded as
+[I-049](backlog.md): difficulty pressure is near zero for a cautious
+player and the whole range is decided by healing/equipment decisions — the
+bold bracket dies every seed without ever reaching floor 3, which matters
+for the I-007 arena retune, Q-004/Q-019 encounter numbers and the Q-010
+challenge-gain model. The identify loop is now exercised and works end to
+end (every scroll spent, every attempt accepted); identifying reward gear
+roughly halves damage taken versus the no-identify cautious baseline in
+this sample, so the loop has measurable value once its decision point is
+visible to human players. With two equipment slots and fixed supplies there
+is still little gear-comparison pressure (I-013/I-014), and the 60 kg cap
+makes reward-gear pickup a real (if rare) decision. This is automated bot
+evidence, not human feedback; Windows hands-on acceptance remains
+I-001/I-004/I-005 and no balance change is included.
 
 After P5, prioritize observed problems before breadth. The next slice can add a
 minimal town/overworld link, dungeon resets, ranged/magic and character setup.

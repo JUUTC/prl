@@ -1,15 +1,24 @@
-//! Headless play harness: drives the shipped crypt playtest with a simple bot
-//! policy and reports engagement signals (actions, HP economy, deaths, loot).
+//! Headless play harness: drives the shipped crypt playtest with bot policies
+//! and reports engagement signals (actions, HP economy, deaths, loot, IDs).
+//!
+//! Policies bracket the difficulty: `cautious` heals generously above half HP
+//! and equips once; `bold` never heals and skips equipment, forcing every
+//! scrap to be taken on base stats. `identify` additionally exercises the
+//! identify loop: at each floor exit (once HP is safely above the quaff
+//! threshold) one carried scroll is read on the highest-rarity unidentified
+//! gear, so both carried scrolls are spent by the final exit.
 //!
 //! This is a diagnostic tool, not gameplay: it never changes rules or content.
-//! Run with `cargo run -p prl_gen --example play_probe -- [seeds]`.
+//! Run with `cargo run -p prl_gen --example play_probe -- [--policy=<name>]
+//! [--no-equip] [--no-heal] [--summary] [seeds]`.
 // Diagnostic example: the harness intentionally prints its report and uses
 // direct unwraps on validated content/fixtures, as the test suites do.
 #![allow(
     clippy::print_stdout,
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::enum_glob_use
+    clippy::enum_glob_use,
+    clippy::struct_excessive_bools
 )]
 
 use std::collections::{BTreeMap, VecDeque};
@@ -20,6 +29,24 @@ use prl_core::{
     TransferItems,
 };
 use prl_gen::CryptPlaytest;
+
+/// Bot behaviour bracketing the difficulty range (I-049).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    /// Generous healing above half HP, equips the best gear once.
+    Cautious,
+    /// Never heals, never equips: base stats only.
+    Bold,
+}
+
+impl Policy {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Cautious => "cautious",
+            Self::Bold => "bold",
+        }
+    }
+}
 
 /// One completed bot run and its measured signals.
 #[derive(Debug, Default)]
@@ -35,10 +62,28 @@ struct RunReport {
     pickups: usize,
     equips: usize,
     identifies: usize,
+    identify_attempts: usize,
     door_opens: usize,
     rejected: BTreeMap<String, usize>,
     messages_seen: usize,
     final_hp: u16,
+    final_max_hp: u16,
+}
+
+/// Aggregate signals over every seed of one policy.
+#[derive(Debug, Default)]
+struct Summary {
+    runs: usize,
+    completed: usize,
+    died: usize,
+    stalled: usize,
+    identifies: usize,
+    identify_attempts: usize,
+    min_final_hp: u16,
+    max_final_hp: u16,
+    total_damage: u64,
+    min_actions: u64,
+    max_actions: u64,
 }
 
 fn config() -> CryptPlaytest {
@@ -135,18 +180,22 @@ fn step_command(state: &CoreState, target: prl_core::Position) -> Command {
     Command::Move(direction)
 }
 
-fn issue(state: &mut CoreState, report: &mut RunReport, command: Command) {
+/// Issues one command, records rejections and returns whether it was accepted.
+/// Rejections also produce outcomes, so callers must use this result rather
+/// than scanning the outcome log to detect acceptance.
+fn issue(state: &mut CoreState, report: &mut RunReport, command: Command) -> bool {
     let before = state
         .outcomes()
         .last()
         .map_or(0, |outcome| outcome.sequence);
-    match state.issue(command) {
-        CommandResult::Accepted { .. } => {}
+    let accepted = match state.issue(command) {
+        CommandResult::Accepted { .. } => true,
         CommandResult::Rejected { reason, .. } => {
             let counter = report.rejected.entry(format!("{reason:?}")).or_insert(0);
             *counter += 1;
+            false
         }
-    }
+    };
     for outcome in state.outcomes().iter().filter(|o| o.sequence > before) {
         use prl_core::OutcomeKind::*;
         match outcome.kind {
@@ -159,6 +208,7 @@ fn issue(state: &mut CoreState, report: &mut RunReport, command: Command) {
             _ => {}
         }
     }
+    accepted
 }
 
 fn heal(state: &mut CoreState, report: &mut RunReport) -> bool {
@@ -186,12 +236,38 @@ fn heal(state: &mut CoreState, report: &mut RunReport) -> bool {
     false
 }
 
-fn supply_upkeep(state: &mut CoreState, report: &mut RunReport) {
+/// Picks up supplies and equips the best gear for each slot. Stops at the
+/// first rejected transfer (full backpack, overweight or no gear) so callers
+/// never retry the same failing command.
+fn supply_upkeep(state: &mut CoreState, report: &mut RunReport, equip: bool) {
     while let Some(command) = state.pickup_command() {
-        issue(state, report, command);
-        report.pickups += 1;
+        let accepted = issue(state, report, command);
+        report.pickups += usize::from(accepted);
+        if !accepted {
+            return;
+        }
+    }
+    if !equip {
+        return;
     }
     for slot in [EquipSlot::MainHand, EquipSlot::Body] {
+        // Equip the best candidate only while nothing of this slot is worn,
+        // or the worn piece is strictly worse; equal-or-better worn gear is
+        // kept so the loop cannot swap the same item back and forth.
+        let worn = state
+            .inventory()
+            .unwrap()
+            .items()
+            .find(|held| {
+                held.container == EQUIPMENT
+                    && state
+                        .inventory()
+                        .unwrap()
+                        .definition(held)
+                        .is_some_and(|definition| definition.kind == ItemKind::Gear(slot))
+            })
+            .and_then(|held| state.inventory().unwrap().definition(held));
+        let worn_rarity = worn.map(|definition| definition.rarity);
         let Some(item) = state
             .inventory()
             .unwrap()
@@ -207,19 +283,15 @@ fn supply_upkeep(state: &mut CoreState, report: &mut RunReport) {
                     item.id,
                 )
             })
+            .filter(|item| {
+                let candidate = state.inventory().unwrap().definition(item).unwrap();
+                worn_rarity.is_none_or(|held| held < candidate.rarity)
+            })
             .map(|item| item.id)
         else {
             continue;
         };
-        let equipped = state
-            .inventory()
-            .unwrap()
-            .items()
-            .any(|held| held.container == EQUIPMENT);
-        if equipped {
-            continue;
-        }
-        issue(
+        let accepted = issue(
             state,
             report,
             Command::Transfer(TransferItems {
@@ -228,8 +300,111 @@ fn supply_upkeep(state: &mut CoreState, report: &mut RunReport) {
                 cell: None,
             }),
         );
-        report.equips += 1;
+        report.equips += usize::from(accepted);
+        if !accepted {
+            return;
+        }
     }
+}
+
+/// Exercises the identify loop once HP is safely above the quaff threshold:
+/// spend one carried Identify scroll on the highest-rarity unidentified gear
+/// (the planner accepts backpack and equipment targets alike, so equipped
+/// reward gear is identified in place without unequipping). Returns whether
+/// an attempt was made.
+fn try_identify(state: &mut CoreState, report: &mut RunReport) -> bool {
+    // No HP guard: the bot only identifies at exits, a safe moment, and an
+    // earlier safety threshold silently blocked the whole loop (I-049).
+    let inventory = state.inventory().unwrap();
+    let Some(scroll) = inventory
+        .items()
+        .find(|item| {
+            item.container == BACKPACK
+                && state.inventory().unwrap().definition(item).unwrap().kind == ItemKind::Identify
+        })
+        .map(|item| item.id)
+    else {
+        return false;
+    };
+    // Any unidentified carried item is a valid target: reward gear, and
+    // unknown consumables whose anonymous appearance hides the effect.
+    let target = inventory
+        .items()
+        .filter(|item| {
+            !item.identified
+                && matches!(item.container, BACKPACK | EQUIPMENT)
+                && state
+                    .inventory()
+                    .unwrap()
+                    .definition(item)
+                    .is_some_and(|definition| !matches!(definition.kind, ItemKind::Identify))
+        })
+        .max_by_key(|item| {
+            (
+                state.inventory().unwrap().definition(item).unwrap().rarity,
+                item.id,
+            )
+        })
+        .map(|item| item.id);
+    let Some(target) = target else {
+        return false;
+    };
+    report.identify_attempts += 1;
+    let before = state
+        .outcomes()
+        .last()
+        .map_or(0, |outcome| outcome.sequence);
+    let accepted = matches!(
+        state.issue(Command::Identify { scroll, target }),
+        CommandResult::Accepted { .. }
+    );
+    if accepted
+        && state
+            .outcomes()
+            .iter()
+            .filter(|outcome| outcome.sequence > before)
+            .any(|outcome| matches!(outcome.kind, prl_core::OutcomeKind::ItemsChanged))
+    {
+        report.identifies += 1;
+    }
+    true
+}
+
+/// At an exit, picks up ground reward gear until one Magic piece is carried
+/// (or the bag refuses more), spends both carried Identify scrolls, then
+/// re-evaluates equipment. A full bag simply leaves the reward gear behind.
+fn exit_identify(state: &mut CoreState, report: &mut RunReport, equip: bool) {
+    let mut reward_carried = false;
+    for _ in 0..8 {
+        let Some(command) = state.pickup_command() else {
+            break;
+        };
+        let accepted = issue(state, report, command);
+        report.pickups += usize::from(accepted);
+        if !accepted {
+            break;
+        }
+        reward_carried = state.inventory().unwrap().items().any(|held| {
+            held.container == BACKPACK
+                && state
+                    .inventory()
+                    .unwrap()
+                    .definition(held)
+                    .is_some_and(|definition| {
+                        matches!(definition.kind, ItemKind::Gear(_))
+                            && definition.rarity >= prl_content::Rarity::Magic
+                    })
+        });
+        if reward_carried {
+            break;
+        }
+    }
+    if reward_carried {
+        try_identify(state, report);
+        try_identify(state, report);
+    }
+    // Re-evaluate gear now that reward pieces may be carried.
+    supply_upkeep(state, report, equip);
 }
 
 /// Prints a small ASCII view of the active floor around the player for debugging.
@@ -271,9 +446,9 @@ fn debug_dump(state: &CoreState) {
     }
 }
 
-/// Plays one seed with a cautious bot: pick up supplies, heal below half,
-/// hunt the nearest visible hostile, otherwise head for the exit.
-fn play_seed(seed: u64) -> RunReport {
+/// Plays one seed with the given policy flags; `identify` additionally
+/// exercises the identify loop before descending.
+fn play_seed(seed: u64, heal_allowed: bool, equip: bool, identify: bool) -> RunReport {
     let config = config();
     let base = prl_content::ContentPack::placeholder().unwrap();
     let mut state = config.build(&base, seed).unwrap();
@@ -307,6 +482,9 @@ fn play_seed(seed: u64) -> RunReport {
             .min_by_key(|actor| (position.chebyshev_distance(actor.position()), actor.id()))
             .map(prl_core::Actor::position);
         if position == exit && !state.actors().any(prl_core::Actor::is_hostile) {
+            if identify {
+                exit_identify(&mut state, &mut report, equip);
+            }
             issue(
                 &mut state,
                 &mut report,
@@ -315,11 +493,11 @@ fn play_seed(seed: u64) -> RunReport {
             continue;
         }
         let wounded = player.max_hp() - player.hp() >= 12;
-        if wounded {
+        if wounded && heal_allowed {
             heal(&mut state, &mut report);
         }
         if state.pickup_command().is_some() {
-            supply_upkeep(&mut state, &mut report);
+            supply_upkeep(&mut state, &mut report, equip);
         }
         let target = hostile_target.unwrap_or(exit);
         let command = step_command(&state, target);
@@ -345,23 +523,89 @@ fn play_seed(seed: u64) -> RunReport {
     report.messages_seen = state.messages().len();
     if let Some(player) = state.player() {
         report.final_hp = player.hp();
+        report.final_max_hp = player.max_hp();
     }
     report.actions = state.clock().player_actions();
     report
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let seeds: Vec<u64> = if args.is_empty() {
+/// Parsed command-line options for one probe invocation.
+struct Options {
+    policy: Policy,
+    heal: bool,
+    equip: bool,
+    identify: bool,
+    summary: bool,
+    seeds: Vec<u64>,
+}
+
+fn parse_options(args: &[String]) -> Options {
+    let mut policy = Policy::Cautious;
+    let mut equip = true;
+    let mut heal_enabled = true;
+    let mut identify = false;
+    let mut summary = false;
+    let mut seeds = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--summary" => summary = true,
+            "--no-equip" => equip = false,
+            "--no-heal" => heal_enabled = false,
+            "--identify" => identify = true,
+            other => match other.strip_prefix("--policy=") {
+                Some("cautious") => policy = Policy::Cautious,
+                Some("bold") => {
+                    policy = Policy::Bold;
+                    heal_enabled = false;
+                    equip = false;
+                }
+                Some(_) | None => seeds.push(other),
+            },
+        }
+    }
+    let seeds: Vec<u64> = if seeds.is_empty() {
         (1..=10).collect()
     } else {
-        args.iter().filter_map(|arg| arg.parse().ok()).collect()
+        seeds.iter().filter_map(|arg| arg.parse().ok()).collect()
     };
+    Options {
+        policy,
+        heal: heal_enabled,
+        equip,
+        identify,
+        summary,
+        seeds,
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Options {
+        policy,
+        heal: heal_enabled,
+        equip,
+        identify,
+        summary,
+        seeds,
+    } = parse_options(&args);
     println!(
-        "seed | result | actions | hp | kills | dmg taken | heals | pickups | equips | ids | doors | floors"
+        "policy: {} | seeds: {} | identify: {} | equip: {} | heal: {}",
+        policy.name(),
+        seeds.len(),
+        identify,
+        equip,
+        heal_enabled
     );
-    for seed in seeds {
-        let report = play_seed(seed);
+    println!(
+        "seed | result | actions | hp | kills | dmg taken | heals | pickups | equips | ids/att | doors | floors"
+    );
+    let mut totals = Summary {
+        min_final_hp: u16::MAX,
+        min_actions: u64::MAX,
+        ..Summary::default()
+    };
+    for seed in &seeds {
+        let report = play_seed(*seed, heal_enabled, equip, identify);
         let result = if report.completed {
             "COMPLETED"
         } else if report.died {
@@ -370,22 +614,56 @@ fn main() {
             "STALLED"
         };
         println!(
-            "{:>4} | {:<9} | {:>7} | {:>3} | {:>5} | {:>9} | {:>5} | {:>7} | {:>6} | {:>3} | {:>5} | {:?}",
+            "{:>4} | {:<9} | {:>7} | {:>3} | {:>5} | {:>9} | {:>5} | {:>7} | {:>6} | {:>3}/{:<3} | {:>5} | {:?}",
             report.seed,
             result,
             report.actions,
-            report.final_hp,
+            format!("{}/{}", report.final_hp, report.final_max_hp),
             report.enemies_killed,
             report.damage_taken,
             report.healing_used,
             report.pickups,
             report.equips,
             report.identifies,
+            report.identify_attempts,
             report.door_opens,
             report.floors_visited
         );
         if !report.rejected.is_empty() {
             println!("     rejections: {:?}", report.rejected);
         }
+        totals.runs += 1;
+        match result {
+            "COMPLETED" => totals.completed += 1,
+            "DIED" => totals.died += 1,
+            _ => totals.stalled += 1,
+        }
+        totals.identifies += report.identifies;
+        totals.identify_attempts += report.identify_attempts;
+        totals.min_final_hp = totals.min_final_hp.min(report.final_hp);
+        totals.max_final_hp = totals.max_final_hp.max(report.final_hp);
+        totals.total_damage += u64::from(report.damage_taken);
+        totals.min_actions = totals.min_actions.min(report.actions);
+        totals.max_actions = totals.max_actions.max(report.actions);
+    }
+    if summary {
+        let runs = totals.runs.max(1);
+        println!(
+            "SUMMARY policy={} runs={} completed={} died={} stalled={} min_final_hp={} max_final_hp={} mean_damage={}.{} actions={}..{} ids={}/{} attempts={}",
+            policy.name(),
+            totals.runs,
+            totals.completed,
+            totals.died,
+            totals.stalled,
+            totals.min_final_hp,
+            totals.max_final_hp,
+            totals.total_damage / runs as u64,
+            (totals.total_damage * 10 / runs as u64) % 10,
+            totals.min_actions,
+            totals.max_actions,
+            totals.identifies,
+            totals.identify_attempts,
+            totals.identify_attempts,
+        );
     }
 }
